@@ -15,6 +15,8 @@
   let controlReady = false;
   let voicePeers = new Map(), remoteAudios = new Map(), remoteVideos = new Map(), candidateQueues = new Map();
   let cameraStream = null, screenStream = null;
+  // Bumped by every stop, so a start still waiting on capture cannot commit.
+  let shareSeq = 0;
   // Peers currently sending their screen, so their tile can say so.
   const screenSharers = new Set();
   const mutedUsers = new Set();
@@ -40,11 +42,7 @@
     $("talk-join-voice").textContent = ownerMuted ? "Muted by owner" : "Join voice";
     $("talk-join-camera").disabled = ownerMuted;
     $("talk-join-camera").textContent = ownerMuted ? "Camera unavailable (muted)" : "📷 Join with webcam";
-    const share = $("talk-screen");
-    if (share) {
-      share.disabled = ownerMuted;
-      share.textContent = ownerMuted ? "Screen share unavailable (muted)" : (screenStream ? "Stop sharing" : "Share screen");
-    }
+    renderShare();
   }
   function updateMicButton() {
     const button = $("talk-mute");
@@ -449,7 +447,7 @@
         if (ownerMuted && cameraStream) await stopCamera();
         updateRoomComposer();
         updateMicButton();
-        status(ownerMuted ? "The room owner muted you and turned off your webcam." : "The room owner unmuted you.");
+        status(ownerMuted ? "The room owner muted you and turned off your webcam or screen share." : "The room owner unmuted you.");
       } else {
         const audio = remoteAudios.get(targetId);
         if (audio) audio.muted = !!payload.muted;
@@ -741,9 +739,10 @@
   }
 
   // ---- Screen sharing -----------------------------------------------------------
-  // One outgoing video slot per peer: sharing swaps the screen into it, stopping
-  // swaps the camera (or nothing) back. Both are replaceTrack, so neither needs a
-  // new offer/answer, and the camera and the screen are never sent at once.
+  // One outgoing video slot per peer: sharing swaps the screen into it and stopping
+  // replaces the track with null. Both are replaceTrack, so neither needs a new
+  // offer/answer. A share turns the camera off when it starts, so the two are never
+  // live at once and nothing keeps capturing behind a share.
   function setRemoteScreen(peerId, sharing) {
     if (sharing) screenSharers.add(peerId);
     else screenSharers.delete(peerId);
@@ -752,6 +751,23 @@
     video.style.objectFit = sharing ? "contain" : "";
     const label = video.closest(".talk-video-tile")?.querySelector(".talk-video-label");
     if (label) label.textContent = remoteName(peerId) + (sharing ? " · screen" : "");
+  }
+
+  // One owner for the share controls: the button, its pressed state and the indicator
+  // all follow screenStream, so a cancelled capture or a fast stop cannot leave the UI
+  // claiming a share that is not happening.
+  function renderShare() {
+    const indicator = $("talk-screen-indicator");
+    if (indicator) indicator.hidden = !screenStream;
+    const button = $("talk-screen");
+    if (!button) return;
+    const sharing = !!screenStream;
+    button.hidden = !voiceActive;
+    button.disabled = ownerMuted;
+    button.textContent = ownerMuted
+      ? "Screen share unavailable (muted)"
+      : (sharing ? "Stop sharing" : "Share screen");
+    button.setAttribute("aria-pressed", String(sharing));
   }
 
   async function startScreenShare() {
@@ -764,14 +780,25 @@
       status("Screen sharing needs HTTPS and a browser that can capture a display.", true);
       return false;
     }
-    // One outgoing video at a time: taking over the slot means the camera goes off.
-    if (cameraStream) await stopCamera();
+    // Every await below rechecks this, so a stop, a mute or a leave that lands in the
+    // middle of a slow capture cannot be overwritten by a share that is already over.
+    const seq = ++shareSeq;
     const roomId = room.id;
     const button = $("talk-screen");
     button.disabled = true;
     let captured = null;
+    // Gives up on a start that lost its race; the stop path already cleaned up peers.
+    const abandoned = () => {
+      if (!captured) return false;
+      if (screenStream === captured) void stopScreenShare();
+      else captured.getTracks().forEach(track => track.stop());
+      return false;
+    };
     try {
+      // Capture before turning anything off: denying or cancelling the picker must
+      // leave the camera the participant already had exactly as it was.
       captured = await navigator.mediaDevices.getDisplayMedia({ video:true, audio:false });
+      if (seq !== shareSeq) return abandoned();
       if (!voiceActive || !room || room.id !== roomId || ownerMuted) {
         captured.getTracks().forEach(track => track.stop());
         status("Screen sharing was not started because the room or call changed.", true);
@@ -779,6 +806,9 @@
       }
       const track = captured.getVideoTracks()[0];
       if (!track) throw new Error("No screen track was provided.");
+      // The capture exists, so the camera can go: one outgoing video at a time.
+      if (cameraStream) await stopCamera();
+      if (seq !== shareSeq) return abandoned();
       screenStream = captured;
       // The browser's own "Stop sharing" bar ends the track; follow it.
       track.addEventListener("ended", () => {
@@ -789,62 +819,52 @@
       preview.style.objectFit = "contain";
       preview.hidden = false;
       await preview.play().catch(() => {});
+      if (seq !== shareSeq) return abandoned();
       for (const pc of voicePeers.values()) {
+        if (seq !== shareSeq) return abandoned();
         const sender = videoSender(pc);
         if (sender) await sender.replaceTrack(track).catch(() => {});
       }
       for (const peerId of voicePeers.keys()) sendSignal(peerId, { screen:true });
-      button.textContent = "Stop sharing";
-      button.setAttribute("aria-pressed", "true");
-      $("talk-screen-indicator").hidden = false;
-      status("Your screen is shared. Participants see it in place of your camera; stop sharing to go back.");
+      status("Your screen is shared. Participants see it in place of your camera, which stays off until you turn it back on.");
       return true;
     } catch (err) {
-      if (captured) captured.getTracks().forEach(track => track.stop());
-      screenStream = null;
-      const preview = $("talk-local-video");
-      if (preview) { preview.srcObject = null; preview.hidden = true; }
-      button.setAttribute("aria-pressed", "false");
-      $("talk-screen-indicator").hidden = true;
+      abandoned();
       status("Screen share unavailable: " + String(err && err.message || err), true);
       return false;
     } finally {
-      button.disabled = false;
-      button.textContent = screenStream ? "Stop sharing" : "Share screen";
+      renderShare();
     }
   }
 
   async function stopScreenShare() {
     const stream = screenStream;
-    const cameraTrack = cameraStream?.getVideoTracks()[0] || null;
     screenStream = null;
+    // A start still waiting on the picker or on replaceTrack must not commit now.
+    shareSeq += 1;
     if (stream) {
+      // A new share can start while this one is being torn down; it owns the slot then.
       for (const pc of voicePeers.values()) {
+        if (screenStream) break;
         const sender = videoSender(pc);
-        if (sender) await sender.replaceTrack(cameraTrack).catch(() => {});
+        if (sender) await sender.replaceTrack(null).catch(() => {});
       }
       stream.getTracks().forEach(track => track.stop());
+      if (!screenStream) {
+        for (const peerId of voicePeers.keys()) sendSignal(peerId, { screen:false });
+        const preview = $("talk-local-video");
+        if (preview) {
+          preview.srcObject = null;
+          preview.style.objectFit = "";
+          preview.hidden = true;
+        }
+      }
     }
-    for (const peerId of voicePeers.keys()) sendSignal(peerId, { screen:false });
-    const preview = $("talk-local-video");
-    if (preview) {
-      preview.srcObject = cameraStream;
-      preview.style.objectFit = "";
-      preview.hidden = !cameraStream;
-    }
-    $("talk-screen-indicator").hidden = true;
-    const button = $("talk-screen");
-    if (button) {
-      button.textContent = "Share screen";
-      button.setAttribute("aria-pressed", "false");
-      button.disabled = ownerMuted;
-    }
+    renderShare();
   }
 
   async function startCamera() {
     if (!voiceActive || cameraStream || !room) return !!cameraStream;
-    // The camera button takes the outgoing video slot back from a shared screen.
-    if (screenStream) await stopScreenShare();
     if (!navigator.mediaDevices?.getUserMedia) {
       status("Camera video needs a supported browser and camera permission.", true);
       return false;
@@ -867,6 +887,9 @@
       }
       const track = captured.getVideoTracks()[0];
       if (!track) throw new Error("No camera track was provided.");
+      // The camera takes the outgoing video slot back, but only now that the capture
+      // exists: denying the camera must not cost the share that is running.
+      if (screenStream) await stopScreenShare();
       cameraStream = captured;
       track.addEventListener("ended", () => {
         if (cameraStream === captured) stopCamera();
@@ -876,8 +899,7 @@
       preview.hidden = false;
       await preview.play().catch(() => {});
       for (const pc of voicePeers.values()) {
-        const sender = pc.getTransceivers().find(item =>
-          item.receiver.track.kind === "video")?.sender;
+        const sender = videoSender(pc);
         if (sender) await sender.replaceTrack(track).catch(() => {});
       }
       button.textContent = "Turn camera off";
@@ -905,8 +927,7 @@
     cameraStream = null;
     if (stream) {
       for (const pc of voicePeers.values()) {
-        const sender = pc.getTransceivers().find(item =>
-          item.receiver.track.kind === "video")?.sender;
+        const sender = videoSender(pc);
         if (sender) await sender.replaceTrack(null).catch(() => {});
       }
       stream.getTracks().forEach(item => item.stop());
@@ -965,7 +986,7 @@
           $("talk-join-camera").hidden = true;
           $("talk-leave-voice").hidden = false;
           $("talk-camera").hidden = false;
-          $("talk-screen").hidden = false;
+          renderShare();
           updateMicButton();
           if (cameraOnly && !(await startCamera())) {
             await leaveVoice();
@@ -1012,8 +1033,6 @@
     $("talk-join-camera").hidden = !room;
     $("talk-leave-voice").hidden = true;
     $("talk-camera").hidden = true;
-    $("talk-screen").hidden = true;
-    $("talk-screen-indicator").hidden = true;
     // Keep the permanent local-preview element across multiple calls.
     // Removing it here would break camera toggles after the first hangup.
     $("talk-video-grid").querySelectorAll(".talk-video-tile:not(.talk-local-video-tile)")

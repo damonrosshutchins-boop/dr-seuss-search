@@ -536,9 +536,9 @@ transport**, not a new tunnel, relay or service.
 
 A Seuss Talk video call can now share a screen. Calls already negotiate one video
 slot per participant, so **Share screen** swaps the display capture into that slot
-with `replaceTrack` and **Stop sharing** puts the camera (or nothing) back. Neither
-needs a new offer/answer exchange, and the camera and the screen are never sent at
-the same time.
+with `replaceTrack` and **Stop sharing** clears it. Neither needs a new offer/answer
+exchange, and starting a share turns the camera off, so the two are never live at the
+same time and nothing keeps capturing behind a share.
 
 - The share ends by itself on the browser's own "Stop sharing" bar, on the room
   owner muting the participant, on leaving the call, and on switching away from the
