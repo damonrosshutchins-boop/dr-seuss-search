@@ -323,6 +323,7 @@
     mutedUsers.clear();
     for (const entry of muteRows || []) mutedUsers.add(entry.user_id);
     ownerMuted = mutedUsers.has(user.id);
+    if (ownerMuted && screenStream) await stopScreenShare();
     if (ownerMuted && cameraStream) await stopCamera();
     updateRoomComposer();
     updateMicButton();
@@ -770,6 +771,15 @@
     button.setAttribute("aria-pressed", String(sharing));
   }
 
+  // Presence carries the share flag as well as the broadcast: a peer that joins
+  // mid-share, or misses the one-off signal, still labels the tile correctly.
+  function trackPresenceScreen() {
+    if (!voiceChannel || !profile) return;
+    voiceChannel.track({
+      user_id:user.id, display_name:profile.display_name, screen:!!screenStream
+    }).catch(() => {});
+  }
+
   async function startScreenShare() {
     if (!voiceActive || !room) {
       status("Join the call first, then share your screen.", true);
@@ -826,6 +836,7 @@
         if (sender) await sender.replaceTrack(track).catch(() => {});
       }
       for (const peerId of voicePeers.keys()) sendSignal(peerId, { screen:true });
+      trackPresenceScreen();
       status("Your screen is shared. Participants see it in place of your camera, which stays off until you turn it back on.");
       return true;
     } catch (err) {
@@ -852,6 +863,7 @@
       stream.getTracks().forEach(track => track.stop());
       if (!screenStream) {
         for (const peerId of voicePeers.keys()) sendSignal(peerId, { screen:false });
+        trackPresenceScreen();
         const preview = $("talk-local-video");
         if (preview) {
           preview.srcObject = null;
@@ -971,6 +983,9 @@
       voiceChannel
         .on("broadcast", { event:"voice-signal" }, ({payload}) => handleSignal(payload))
         .on("presence", { event:"sync" }, () => {
+          // Presence carries the share flag too, so a peer that missed the broadcast
+          // (or joined mid-share) still gets the right tile.
+          for (const person of voicePeople()) setRemoteScreen(person.user_id, !!person.screen);
           renderVoiceMembers();
           syncVoicePeers();
         });
