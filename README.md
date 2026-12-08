@@ -531,3 +531,24 @@ transport**, not a new tunnel, relay or service.
   third-party APIs or unusual browser engines may still fail. The website
   doesn't fetch or rehost third-party game files and no unlicensed game
   assets were added. Live browser play still needs to be tested.
+
+## Seuss Talk screen sharing (December 2026)
+
+A Seuss Talk video call can now share a screen. Calls already negotiate one video
+slot per participant, so **Share screen** swaps the display capture into that slot
+with `replaceTrack` and **Stop sharing** clears it. Neither needs a new offer/answer
+exchange, and starting a share turns the camera off, so the two are never live at the
+same time and nothing keeps capturing behind a share.
+
+- The share ends by itself on the browser's own "Stop sharing" bar, on the room
+  owner muting the participant, on leaving the call, and on switching away from the
+  Seuss Talk tab.
+- Participants see the screen letterboxed (`object-fit: contain`) and labelled
+  "· screen"; a participant who joins mid-share is told over the existing voice
+  channel, so the tile is not mistaken for a camera.
+- Screen sharing is opt-in, video only, and leaves the microphone track untouched.
+  It needs HTTPS (or localhost) and a browser that implements `getDisplayMedia`.
+
+Verified locally by syntax, DOM wiring and the join-first guard; a real
+two-participant share still needs a live session with two accounts and a display
+to capture.

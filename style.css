@@ -1378,12 +1378,13 @@ body:not(.site-authenticated) #site-login:not([open]) {
   margin: 0;
   line-height: 1.5;
 }
-#talk-camera[aria-pressed="true"] {
+#talk-camera[aria-pressed="true"],
+#talk-screen[aria-pressed="true"] {
   background: #a82e37;
   border-color: #7e222b;
   color: #fff;
 }
-#talk-camera:focus-visible, #talk-join-camera:focus-visible {
+#talk-camera:focus-visible, #talk-join-camera:focus-visible, #talk-screen:focus-visible {
   outline: 3px solid #49a36a;
   outline-offset: 3px;
 }
