@@ -604,8 +604,6 @@
     const videoTransceiver = pc.addTransceiver("video", { direction:"sendrecv" });
     const outgoingVideo = screenStream?.getVideoTracks()[0] || cameraStream?.getVideoTracks()[0];
     if (outgoingVideo) await videoTransceiver.sender.replaceTrack(outgoingVideo);
-    // A peer that joins mid-share is told, or it would label the screen as a camera.
-    if (screenStream) sendSignal(peerId, { screen:true });
     pc.onicecandidate = (event) => {
       if (event.candidate) sendSignal(peerId, { candidate:event.candidate });
     };
@@ -659,11 +657,6 @@
   async function handleSignal(payload) {
     if (!payload || payload.to !== user.id || !voiceActive) return;
     const peerId = payload.from;
-    // A screen flag can arrive before either side has a tile; remember it either way.
-    if ("screen" in payload && !payload.description && !payload.candidate && !payload.leave) {
-      setRemoteScreen(peerId, !!payload.screen);
-      return;
-    }
     try {
       const pc = await makePeer(peerId, false);
       if (payload.description) {
@@ -807,7 +800,11 @@
     try {
       // Capture before turning anything off: denying or cancelling the picker must
       // leave the camera the participant already had exactly as it was.
-      captured = await navigator.mediaDevices.getDisplayMedia({ video:true, audio:false });
+      // A screen does not need 30fps or a full-resolution encode into every peer.
+      captured = await navigator.mediaDevices.getDisplayMedia({
+        video:{ frameRate:{ ideal:15, max:30 } },
+        audio:false
+      });
       if (seq !== shareSeq) return abandoned();
       if (!voiceActive || !room || room.id !== roomId || ownerMuted) {
         captured.getTracks().forEach(track => track.stop());
@@ -816,6 +813,8 @@
       }
       const track = captured.getVideoTracks()[0];
       if (!track) throw new Error("No screen track was provided.");
+      // Tells the encoder this is text and UI, not a face.
+      track.contentHint = "detail";
       // The capture exists, so the camera can go: one outgoing video at a time.
       if (cameraStream) await stopCamera();
       if (seq !== shareSeq) return abandoned();
@@ -835,7 +834,6 @@
         const sender = videoSender(pc);
         if (sender) await sender.replaceTrack(track).catch(() => {});
       }
-      for (const peerId of voicePeers.keys()) sendSignal(peerId, { screen:true });
       trackPresenceScreen();
       status("Your screen is shared. Participants see it in place of your camera, which stays off until you turn it back on.");
       return true;
@@ -862,7 +860,6 @@
       }
       stream.getTracks().forEach(track => track.stop());
       if (!screenStream) {
-        for (const peerId of voicePeers.keys()) sendSignal(peerId, { screen:false });
         trackPresenceScreen();
         const preview = $("talk-local-video");
         if (preview) {
